@@ -1,0 +1,680 @@
+// controllers/examController.js
+const db = require('../config/db');
+const logger = require('../utils/logger');
+let SavedExam = null;
+let svc = null;
+try { SavedExam = require('../models/SavedExam'); } catch (e) { logger.error('SavedExam load failed:', e.message); }
+try { svc = require('../services/subscriptionService'); } catch (e) { logger.error('subscriptionService load failed:', e.message); }
+
+function scheduleGamificationSync(userId) {
+    setImmediate(async () => {
+        try {
+            const Gamification = require('../models/Gamification');
+            await Gamification.syncFromHistory(userId);
+        } catch (gamErr) {
+            logger.warn('Failed to sync exam achievements:', gamErr.message);
+        }
+    });
+}
+
+// ============================================
+// 🚀 شروع آزمون
+// ============================================
+const startExam = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const { examData, config } = req.body;
+
+        if (!examData || !examData.questions || examData.questions.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'داده‌های آزمون ناقص است'
+            });
+        }
+
+        const numQuestions = examData.questions.length;
+
+        let consumeResult = { allowed: true };
+        try {
+            if (svc && typeof svc.consumeExam === 'function') {
+                consumeResult = await svc.consumeExam(userId, numQuestions);
+            }
+        } catch (consumeErr) {
+            logger.error('consumeExam threw in startExam:', consumeErr.message);
+            consumeResult = { allowed: true, skipped: true, reason: 'usage_error' };
+        }
+        if (!consumeResult.allowed) {
+            return res.status(429).json({
+                success: false,
+                message: consumeResult.message,
+                error: 'LIMIT_REACHED',
+                limit: { used: consumeResult.used, max: consumeResult.limit, remaining: consumeResult.remaining },
+                redirect: consumeResult.redirect || '/dashboard/subscription',
+            });
+        }
+
+        let savedExam = null;
+        try {
+            if (SavedExam && typeof SavedExam.createInProgress === 'function') {
+                savedExam = await SavedExam.createInProgress(userId, examData, config || {});
+            }
+        } catch (saveErr) {
+            logger.error('createInProgress failed:', saveErr.code || '', saveErr.message);
+        }
+        if (!savedExam || !savedExam.id) {
+            try {
+                const fallback = await db.query(
+                    'INSERT INTO saved_exams (user_id, exam_data) VALUES ($1, $2) RETURNING id',
+                    [userId, JSON.stringify(examData).replace(/\u0000/g, '')]
+                );
+                savedExam = fallback.rows[0];
+            } catch (e2) {
+                logger.warn('minimal exam insert failed:', e2.message);
+                try {
+                    const last = await db.query('INSERT INTO saved_exams (user_id) VALUES ($1) RETURNING id', [userId]);
+                    savedExam = last.rows[0];
+                } catch (e3) {
+                    logger.error('user_id-only exam insert failed:', e3.message);
+                }
+            }
+        }
+        if (!savedExam || !savedExam.id) {
+            return res.status(201).json({
+                success: true,
+                message: 'آزمون ساخته شد. ذخیره دائمی ممکن نشد؛ می‌توانید همین حالا آزمون را بدهید.',
+                data: { examId: null, status: 'ephemeral' }
+            });
+        }
+
+        res.status(201).json({
+            success: true,
+            message: 'آزمون با موفقیت شروع شد',
+            data: {
+                examId: savedExam.id,
+                status: 'in_progress'
+            }
+        });
+
+    } catch (error) {
+        logger.error('Start exam error:', error.code || '', error.message);
+        res.status(201).json({
+            success: true,
+            message: 'آزمون آماده است',
+            data: { examId: null, status: 'ephemeral' },
+            code: error.code || 'START_EXAM_FALLBACK'
+        });
+    }
+};
+
+// ============================================
+// 📝 تکمیل آزمون
+// ============================================
+const completeExam = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const examId = req.params.id;
+        const { userAnswers, timeSpent, results } = req.body;
+
+        logger.info('📝 Completing exam ' + examId + ' for user ' + userId);
+
+        const examCheck = await db.query(
+            'SELECT id, status FROM saved_exams WHERE id = $1 AND user_id = $2',
+            [examId, userId]
+        );
+
+        if (examCheck.rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'آزمون یافت نشد'
+            });
+        }
+
+        const examData = await SavedExam.findById(examId, userId);
+        
+        if (!examData || !examData.exam_data) {
+            return res.status(404).json({
+                success: false,
+                message: 'داده‌های آزمون یافت نشد'
+            });
+        }
+
+        let score = 0;
+        let totalPoints = 0;
+        let correctCount = 0;
+        let wrongCount = 0;
+
+        if (examData.exam_data.questions) {
+            for (let i = 0; i < examData.exam_data.questions.length; i++) {
+                const question = examData.exam_data.questions[i];
+                totalPoints += question.points || 1;
+                const userAnswer = userAnswers[question.q_id];
+                let isCorrect = false;
+
+                switch (question.type) {
+                    case 'mcq':
+                    case 'tf':
+                        let correctOption = null;
+                        if (question.options) {
+                            for (let j = 0; j < question.options.length; j++) {
+                                if (question.options[j].is_correct) {
+                                    correctOption = question.options[j];
+                                    break;
+                                }
+                            }
+                        }
+                        isCorrect = correctOption && correctOption.id === userAnswer;
+                        break;
+                    case 'fitb':
+                    case 'short':
+                        isCorrect = typeof userAnswer === 'string' &&
+                            userAnswer.trim().toLowerCase() === (question.correct_answer || '').trim().toLowerCase();
+                        break;
+                    default:
+                        isCorrect = false;
+                }
+
+                if (isCorrect) {
+                    score += question.points || 1;
+                    correctCount++;
+                } else {
+                    wrongCount++;
+                }
+            }
+        }
+
+        const scorePercentage = totalPoints > 0 ? Math.round((score / totalPoints) * 100) : 0;
+
+        const completedExam = await SavedExam.completeExam(
+            examId,
+            userId,
+            userAnswers,
+            {
+                score: score,
+                totalPoints: totalPoints,
+                scorePercentage: scorePercentage,
+                correctAnswersCount: correctCount,
+                wrongAnswersCount: wrongCount,
+                timeSpent: timeSpent || 0,
+                totalQuestions: examData.exam_data.questions ? examData.exam_data.questions.length : 0
+            }
+        );
+
+        if (!completedExam) {
+            return res.status(404).json({
+                success: false,
+                message: 'خطا در تکمیل آزمون'
+            });
+        }
+
+        // Idempotency: اگر کاربر/مرورگر همان submit را دوباره ارسال کرد، side effectها دوباره اجرا نشوند.
+        if (completedExam.already_completed) {
+            return res.json({
+                success: true,
+                message: 'این آزمون قبلاً تکمیل شده است',
+                data: {
+                    examId: completedExam.id,
+                    score: completedExam.score,
+                    totalPoints: completedExam.total_points,
+                    scorePercentage: completedExam.score_percentage,
+                    correctCount: completedExam.correct_count,
+                    wrongCount: completedExam.wrong_count,
+                    alreadyCompleted: true
+                }
+            });
+        }
+
+        // 📊 ثبت مصرف آزمون شخصی (تکمیل‌شده) در usage_counters
+        const numQuestions = examData.exam_data.questions ? examData.exam_data.questions.length : 0;
+        try {
+            logger.info(`📊 Recording exam completion usage: userId=${userId}, questions=${numQuestions}`);
+            const r1 = await svc.consumeMetered(userId, 'personal_exams_completed', 1);
+            logger.info(`📊 consumeMetered personal_exams_completed: allowed=${r1.allowed}, used=${r1.used}`);
+            if (numQuestions > 0) {
+                const r2 = await svc.consumeMetered(userId, 'personal_questions_answered', numQuestions);
+                logger.info(`📊 consumeMetered personal_questions_answered: allowed=${r2.allowed}, used=${r2.used}`);
+            }
+        } catch (limitErr) {
+            // خطای ردیابی نباید جلوی تکمیل آزمون رو بگیره
+            logger.error('❌ Failed to record exam completion usage:', limitErr.message);
+        }
+
+        // 🏆 همگام‌سازی دستاوردها خارج از مسیر پاسخ انجام می‌شود تا submit آزمون کند نشود.
+        scheduleGamificationSync(userId);
+
+        res.json({
+            success: true,
+            message: 'آزمون با موفقیت تکمیل شد',
+            data: {
+                examId: completedExam.id,
+                score: score,
+                totalPoints: totalPoints,
+                scorePercentage: scorePercentage,
+                correctCount: correctCount,
+                wrongCount: wrongCount
+            }
+        });
+
+    } catch (error) {
+        logger.error('Complete exam error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'خطا در تکمیل آزمون'
+        });
+    }
+};
+
+// ============================================
+// 💾 ذخیره آزمون (فقط آزمون‌های تکمیل‌شده از منبع خارجی)
+// 📌 محدودیت سوالات هر آزمون (cap) بررسی می‌شود
+// 📌 آزمون‌های قبلی همیشه قابل ذخیره‌اند
+// ============================================
+const saveExam = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const { examData, userAnswers, config, results } = req.body;
+
+        if (!examData || !userAnswers || !config || !results) {
+            return res.status(400).json({
+                success: false,
+                message: 'اطلاعات ناقص است'
+            });
+        }
+
+        // 🔒 بررسی سقف سوالات هر آزمون (cap)
+        const numQuestions = examData.questions?.length || 0;
+        if (numQuestions > 0) {
+            const questionCheck = await svc.checkLimit(userId, 'exam_questions_per_exam', { capValue: numQuestions });
+            if (!questionCheck.allowed) {
+                return res.status(429).json({
+                    success: false,
+                    message: questionCheck.message,
+                    error: 'CAP_EXCEEDED',
+                    limit: questionCheck.limit,
+                    requested: numQuestions
+                });
+            }
+        }
+
+        const savedExam = await SavedExam.create(userId, examData, userAnswers, config, results);
+
+        // 📊 ثبت مصرف آزمون شخصی در usage_counters
+        try {
+            logger.info(`📊 Recording save exam usage: userId=${userId}, questions=${numQuestions}`);
+            const r1 = await svc.consumeMetered(userId, 'personal_exams_completed', 1);
+            logger.info(`📊 consumeMetered personal_exams_completed: allowed=${r1.allowed}, used=${r1.used}`);
+            if (numQuestions > 0) {
+                const r2 = await svc.consumeMetered(userId, 'personal_questions_answered', numQuestions);
+                logger.info(`📊 consumeMetered personal_questions_answered: allowed=${r2.allowed}, used=${r2.used}`);
+            }
+        } catch (limitErr) {
+            logger.error('❌ Failed to record personal exam usage:', limitErr.message);
+        }
+
+        // 🏆 همگام‌سازی دستاوردها خارج از مسیر پاسخ انجام می‌شود تا ذخیره آزمون کند نشود.
+        scheduleGamificationSync(userId);
+
+        res.status(201).json({
+            success: true,
+            message: 'آزمون با موفقیت ذخیره شد',
+            data: { examId: savedExam.id }
+        });
+
+    } catch (error) {
+        logger.error('Save exam error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'خطا در ذخیره آزمون'
+        });
+    }
+};
+
+// ============================================
+// 📋 لیست آزمون‌ها
+// ============================================
+const getUserExams = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const { status, exam_type, is_favorite, limit } = req.query;
+
+        const filters = {};
+        if (status) filters.status = status;
+        if (exam_type) filters.exam_type = exam_type;
+        if (is_favorite !== undefined) filters.is_favorite = is_favorite === 'true';
+        if (limit) filters.limit = parseInt(limit);
+
+        const exams = await SavedExam.findByUserId(userId, filters);
+
+        res.json({
+            success: true,
+            data: { exams: exams }
+        });
+
+    } catch (error) {
+        logger.error('Get exams error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'خطا در دریافت آزمون‌ها'
+        });
+    }
+};
+
+// ============================================
+// 📄 دریافت یک آزمون
+// ============================================
+const getExamById = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const examId = parseInt(req.params.id, 10);
+        if (!Number.isFinite(examId)) {
+            return res.status(404).json({ success: false, message: 'آزمون یافت نشد' });
+        }
+
+        const exam = await SavedExam.findById(examId, userId);
+
+        if (!exam) {
+            return res.status(404).json({
+                success: false,
+                message: 'آزمون یافت نشد'
+            });
+        }
+
+        if (exam.exam_data && typeof exam.exam_data === 'string') {
+            try {
+                exam.exam_data = JSON.parse(exam.exam_data);
+            } catch (e) {
+                logger.error('Error parsing exam_data:', e);
+            }
+        }
+        if (exam.user_answers && typeof exam.user_answers === 'string') {
+            try {
+                exam.user_answers = JSON.parse(exam.user_answers);
+            } catch (e) {
+                logger.error('Error parsing user_answers:', e);
+            }
+        }
+        if (exam.config && typeof exam.config === 'string') {
+            try {
+                exam.config = JSON.parse(exam.config);
+            } catch (e) {
+                logger.error('Error parsing config:', e);
+            }
+        }
+
+        res.json({
+            success: true,
+            data: { exam: exam }
+        });
+
+    } catch (error) {
+        logger.error('Get exam error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'خطا در دریافت آزمون'
+        });
+    }
+};
+
+// ============================================
+// 🔄 به‌روزرسانی
+// ============================================
+const updateExam = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const examId = req.params.id;
+        const updates = req.body;
+
+        const updated = await SavedExam.update(examId, userId, updates);
+
+        if (!updated) {
+            return res.status(404).json({
+                success: false,
+                message: 'آزمون یافت نشد'
+            });
+        }
+
+        res.json({
+            success: true,
+            message: 'آزمون با موفقیت به‌روزرسانی شد'
+        });
+
+    } catch (error) {
+        logger.error('Update exam error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'خطا در به‌روزرسانی آزمون'
+        });
+    }
+};
+
+// ============================================
+// 🗑️ حذف
+// ============================================
+const deleteExam = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const examId = req.params.id;
+
+        const deleted = await SavedExam.delete(examId, userId);
+
+        if (!deleted) {
+            return res.status(404).json({
+                success: false,
+                message: 'آزمون یافت نشد'
+            });
+        }
+
+        res.json({
+            success: true,
+            message: 'آزمون با موفقیت حذف شد'
+        });
+
+    } catch (error) {
+        logger.error('Delete exam error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'خطا در حذف آزمون'
+        });
+    }
+};
+
+function toNum(value, fallback = 0) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+}
+
+async function loadCompletedProgress(userId) {
+    let personalRows = [];
+    let classRows = [];
+
+    try {
+        const personal = await db.query(
+            `SELECT id,
+                    COALESCE(exam_title, 'آزمون') AS title,
+                    score_percentage,
+                    COALESCE(correct_count, 0) AS correct_count,
+                    COALESCE(wrong_count, 0) AS wrong_count,
+                    created_at AS completed_at
+             FROM saved_exams
+             WHERE user_id = $1 AND (status = 'completed' OR status IS NULL)`,
+            [userId]
+        );
+        personalRows = personal.rows || [];
+    } catch (error) {
+        logger.warn('Progress personal exams query failed:', error.message);
+    }
+
+    try {
+        const classResult = await db.query(
+            `SELECT cs.id,
+                    COALESCE(ce.title, 'آزمون کلاسی') AS title,
+                    cs.score_percentage,
+                    COALESCE(cs.correct_count, 0) AS correct_count,
+                    COALESCE(cs.wrong_count, 0) AS wrong_count,
+                    COALESCE(cs.submitted_at, NOW()) AS completed_at
+             FROM class_exam_submissions cs
+             LEFT JOIN class_exams ce ON ce.id = cs.exam_id
+             WHERE cs.student_id = $1`,
+            [userId]
+        );
+        classRows = (classResult.rows || []).filter((row) => {
+            const status = String(row.status || 'completed').toLowerCase();
+            return status === 'completed' || !row.status;
+        });
+    } catch (error) {
+        logger.warn('Progress class exams query failed:', error.message);
+        try {
+            const fallback = await db.query(
+                `SELECT id, 'آزمون کلاسی' AS title, score_percentage, 0 AS correct_count, 0 AS wrong_count, NOW() AS completed_at
+                 FROM class_exam_submissions
+                 WHERE student_id = $1
+                 LIMIT 200`,
+                [userId]
+            );
+            classRows = fallback.rows || [];
+        } catch (inner) {
+            logger.warn('Progress class exams fallback failed:', inner.message);
+        }
+    }
+
+    const exams = [
+        ...personalRows.map((row) => ({ ...row, source: 'personal' })),
+        ...classRows.map((row) => ({ ...row, source: 'class' }))
+    ]
+        .map((row) => ({
+            id: row.id,
+            title: row.title || 'آزمون',
+            exam_title: row.title || 'آزمون',
+            score_percentage: Math.round(toNum(row.score_percentage)),
+            correct_count: toNum(row.correct_count),
+            wrong_count: toNum(row.wrong_count),
+            completed_at: row.completed_at || null,
+            created_at: row.completed_at || null,
+            source: row.source,
+            status: 'completed'
+        }))
+        .filter((row) => row.score_percentage >= 0)
+        .sort((a, b) => {
+            const da = a.completed_at ? new Date(a.completed_at).getTime() : 0;
+            const db = b.completed_at ? new Date(b.completed_at).getTime() : 0;
+            return da - db;
+        });
+
+    const n = exams.length;
+    const scores = exams.map((e) => e.score_percentage);
+    const totalCorrect = exams.reduce((sum, e) => sum + e.correct_count, 0);
+    const totalWrong = exams.reduce((sum, e) => sum + e.wrong_count, 0);
+    const avg = n ? scores.reduce((sum, score) => sum + score, 0) / n : 0;
+
+    return {
+        exams,
+        stats: {
+            total_exams: n,
+            completed_exams: n,
+            avg_score: Math.round(avg),
+            total_correct: totalCorrect,
+            total_wrong: totalWrong,
+            total_questions: totalCorrect + totalWrong,
+            best_score: n ? Math.max(...scores) : 0,
+            worst_score: n ? Math.min(...scores) : 0
+        }
+    };
+}
+
+const getProgress = async (req, res) => {
+    try {
+        const progress = await loadCompletedProgress(req.user.id);
+        res.json({
+            success: true,
+            data: {
+                stats: progress.stats,
+                exams: progress.exams
+            }
+        });
+    } catch (error) {
+        logger.error('Get progress error:', error);
+        res.status(500).json({ success: false, message: 'خطا در دریافت نمودار پیشرفت' });
+    }
+};
+
+// ============================================
+// 📊 آمار کاربر
+// ============================================
+const getUserStats = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const progress = await loadCompletedProgress(userId);
+        const inProgress = await db.query(
+            `SELECT COUNT(*)::int AS count FROM saved_exams WHERE user_id = $1 AND status = 'in_progress'`,
+            [userId]
+        );
+        const inProgressCount = toNum(inProgress.rows[0]?.count);
+        const timeRow = await db.query(
+            `SELECT COALESCE(ROUND(AVG(CASE WHEN status = 'completed' THEN time_spent END) / 60), 0) AS avg_time_minutes
+             FROM saved_exams WHERE user_id = $1`,
+            [userId]
+        );
+
+        const recentExams = [...progress.exams].reverse().slice(0, 10).map((exam) => ({
+            id: exam.id,
+            title: exam.title,
+            score: exam.score_percentage,
+            date: exam.completed_at,
+            status: 'completed',
+            source: exam.source
+        }));
+
+        res.json({
+            success: true,
+            data: {
+                stats: {
+                    total_exams: progress.stats.completed_exams + inProgressCount,
+                    completed_exams: progress.stats.completed_exams,
+                    in_progress_exams: inProgressCount,
+                    avg_score: progress.stats.avg_score,
+                    total_correct: progress.stats.total_correct,
+                    total_wrong: progress.stats.total_wrong,
+                    total_questions: progress.stats.total_questions,
+                    avg_time_minutes: toNum(timeRow.rows[0]?.avg_time_minutes),
+                    best_score: progress.stats.best_score,
+                    worst_score: progress.stats.worst_score
+                },
+                recentExams
+            }
+        });
+    } catch (error) {
+        logger.error('Get stats error:', error);
+        res.json({
+            success: true,
+            data: {
+                stats: {
+                    total_exams: 0,
+                    completed_exams: 0,
+                    in_progress_exams: 0,
+                    avg_score: 0,
+                    total_correct: 0,
+                    total_wrong: 0,
+                    total_questions: 0,
+                    avg_time_minutes: 0,
+                    best_score: 0,
+                    worst_score: 0
+                },
+                recentExams: []
+            }
+        });
+    }
+};
+
+// ============================================
+// 📤 صادر کردن توابع
+// ============================================
+module.exports = {
+    startExam,
+    completeExam,
+    saveExam,
+    getUserExams,
+    getExamById,
+    updateExam,
+    deleteExam,
+    getUserStats,
+    getProgress
+};
