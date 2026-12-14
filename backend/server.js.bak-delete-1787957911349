@@ -1,0 +1,350 @@
+// backend/server.js
+const express = require('express');
+const cors = require('cors');
+const cookieParser = require('cookie-parser');
+const logger = require('./utils/logger');
+require('dotenv').config();
+
+const authRoutes = require('./routes/authRoutes');
+const { authMiddleware, adminMiddleware } = require('./middleware/auth');
+const examRoutes = require('./routes/examRoutes');
+const contactRoutes = require('./routes/contactRoutes');
+const adminRoutes = require('./routes/adminRoutes');
+const classRoutes = require('./routes/classRoutes');
+let deleteClassController = { deleteClass: (req, res) => res.status(500).json({ success: false, message: 'ماژول حذف کلاس روی سرور نیست' }) };
+try { deleteClassController = require('./controllers/deleteClassController'); } catch (_) {}
+const classExamRoutes = require('./routes/classExamRoutes');
+const ticketRoutes = require('./routes/ticketRoutes');
+const gamificationRoutes = require('./routes/gamificationRoutes');
+const notificationRoutes = require('./routes/notificationRoutes');
+const advisorRoutes = require('./routes/advisorRoutes');
+const subscriptionRoutes = require('./routes/subscriptionRoutes');
+const generationRoutes = require('./routes/generationRoutes');
+const profileRoutes = require('./routes/profileRoutes');
+const profileController = require('./controllers/profileController');
+const adminControllerDirect = require('./controllers/adminController');
+const { adminAccessGuard, adminRateLimit, auditAdminAction, adminCsrfProtection } = require('./middleware/adminSecurity');
+const {
+    allowedOrigins,
+    corsOptions,
+    requestId,
+    securityHeaders,
+    noStoreForSensitive,
+    sanitizeRequest,
+    trafficMonitor,
+    validateContentType,
+    rateLimit,
+    createConcurrencyLimiter,
+} = require('./middleware/security');
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// ============================================
+// 🛡️ Security / Stability Middleware
+// ============================================
+app.use(requestId);
+app.use(securityHeaders);
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
+app.use(noStoreForSensitive);
+app.use(trafficMonitor);
+app.use(validateContentType);
+
+const globalLimiter = rateLimit({
+    name: 'global',
+    windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 5 * 60 * 1000),
+    max: Number(process.env.RATE_LIMIT_GLOBAL_MAX || 900),
+    skip: (req) => req.path === '/api/health',
+});
+const authLimiter = rateLimit({
+    name: 'auth',
+    windowMs: 15 * 60 * 1000,
+    max: Number(process.env.RATE_LIMIT_AUTH_MAX || 40),
+    keyGenerator: (req) => `${req.headers['x-forwarded-for'] || req.ip || req.socket?.remoteAddress || 'ip'}:${req.body?.phone || ''}`,
+    message: 'تعداد تلاش‌های ورود/ثبت‌نام زیاد است. لطفاً چند دقیقه بعد دوباره تلاش کنید.'
+});
+const otpLimiter = rateLimit({
+    name: 'otp',
+    windowMs: 60 * 60 * 1000,
+    max: Number(process.env.RATE_LIMIT_OTP_MAX || 8),
+    keyGenerator: (req) => `${req.headers['x-forwarded-for'] || req.ip || req.socket?.remoteAddress || 'ip'}:${req.body?.phone || ''}`,
+    message: 'تعداد درخواست کد تأیید زیاد است. لطفاً بعداً دوباره تلاش کنید.'
+});
+const writeLimiter = rateLimit({
+    name: 'write',
+    windowMs: 60 * 1000,
+    max: Number(process.env.RATE_LIMIT_WRITE_MAX || 180),
+    skip: (req) => ['GET', 'HEAD', 'OPTIONS'].includes(req.method),
+});
+const expensiveLimiter = rateLimit({
+    name: 'expensive',
+    windowMs: 60 * 1000,
+    max: Number(process.env.RATE_LIMIT_EXPENSIVE_MAX || 30),
+    message: 'تعداد درخواست‌های سنگین زیاد است. لطفاً کمی بعد دوباره تلاش کنید.'
+});
+const expensiveConcurrency = createConcurrencyLimiter({
+    name: 'expensive',
+    maxGlobal: Number(process.env.MAX_EXPENSIVE_CONCURRENCY || 80),
+    maxPerIp: Number(process.env.MAX_EXPENSIVE_CONCURRENCY_PER_IP || 6),
+    timeoutMs: Number(process.env.EXPENSIVE_REQUEST_TIMEOUT_MS || 120000),
+});
+
+app.use(globalLimiter);
+app.use(writeLimiter);
+
+// ============================================
+// 📦 Body parsing
+// - مقدار قبلی 50mb برای کل API خطرناک بود.
+// - برای پایداری، پیش‌فرض محدود شد و قابل تنظیم با env است.
+// ============================================
+const jsonLimit = process.env.JSON_BODY_LIMIT || '15mb';
+app.use(express.json({ limit: jsonLimit, strict: true }));
+app.use(express.urlencoded({ extended: true, limit: '2mb', parameterLimit: 200 }));
+app.use(cookieParser());
+app.use(sanitizeRequest);
+
+// ============================================
+// 🚀 Routes
+// ============================================
+// DIRECT_AUTH_PROFILE_ROUTES_FINAL - must stay before app.use('/api/auth', authRoutes)
+app.get('/api/auth/profile-ping', (req, res) => res.json({ success: true, source: 'DIRECT_AUTH_PROFILE_ROUTES_FINAL' }));
+const authControllerDirect = require('./controllers/authController');
+app.post('/api/auth/refresh', (req, res, next) => {
+    const fn = authControllerDirect.refreshSession;
+    if (typeof fn !== 'function') {
+        return res.status(500).json({ success: false, message: 'تمدید نشست روی سرور در دسترس نیست' });
+    }
+    return fn(req, res, next);
+});
+app.get('/api/auth/me', authMiddleware, (req, res, next) => {
+    const fn = authControllerDirect.getMe;
+    if (typeof fn !== 'function') {
+        return res.status(500).json({ success: false, message: 'دریافت کاربر روی سرور در دسترس نیست' });
+    }
+    return fn(req, res, next);
+});
+app.get('/api/auth/profile', authMiddleware, profileController.getProfile);
+app.post('/api/auth/profile', authMiddleware, profileController.updateProfile);
+app.put('/api/auth/profile', authMiddleware, profileController.updateProfile);
+app.patch('/api/auth/profile', authMiddleware, profileController.updateProfile);
+app.post('/api/auth/profile/password', authMiddleware, profileController.changePassword);
+app.put('/api/auth/profile/password', authMiddleware, profileController.changePassword);
+app.patch('/api/auth/profile/password', authMiddleware, profileController.changePassword);
+
+// DIRECT_ADMIN_CRITICAL_ROUTES_V1
+// این مسیرها علاوه بر adminRoutes ثبت می‌شوند تا در production اگر route bundle قدیمی/stale باشد،
+// مسیرهای حیاتی داشبورد ادمین 404 نشوند. همچنان همه لایه‌های امنیتی ادمین اعمال می‌شوند.
+const directAdminStack = [authMiddleware, adminMiddleware, adminRateLimit, adminAccessGuard, auditAdminAction];
+const directAdminWriteStack = [authMiddleware, adminMiddleware, adminRateLimit, adminAccessGuard, auditAdminAction, adminCsrfProtection];
+const directAdminHandler = (name) => async (req, res, next) => {
+    const fn = adminControllerDirect[name];
+    if (typeof fn !== 'function') {
+        return res.status(500).json({
+            success: false,
+            message: `هندلر مدیریت «${name}» روی سرور در دسترس نیست. فایل controllers/adminController.js ناقص یا نسخه قدیمی است.`,
+            code: 'ADMIN_HANDLER_MISSING'
+        });
+    }
+    return fn(req, res, next);
+};
+app.get('/api/admin/system-health', ...directAdminStack, directAdminHandler('getSystemHealth'));
+app.get('/api/admin/security/audit-logs', ...directAdminStack, directAdminHandler('getAdminAuditLogs'));
+app.post('/api/admin/tickets/:id/reply', ...directAdminWriteStack, directAdminHandler('replyTicket'));
+app.post('/api/admin/tickets/:id/answer', ...directAdminWriteStack, directAdminHandler('replyTicket'));
+
+app.use('/api/auth/login', authLimiter);
+app.use('/api/auth/register', authLimiter, otpLimiter);
+app.use('/api/auth/verify', authLimiter);
+app.use('/api/auth/resend-verification', otpLimiter);
+app.use('/api/auth/forgot-password', authLimiter, otpLimiter);
+app.use('/api/auth/reset-password', authLimiter);
+
+app.use('/api/generation/exam', expensiveLimiter, expensiveConcurrency);
+app.use('/api/exams/start', expensiveLimiter, expensiveConcurrency);
+app.use('/api/advisor/chat', expensiveLimiter, expensiveConcurrency);
+app.use('/api/class-exams', (req, res, next) => {
+    if (req.method === 'POST') return expensiveLimiter(req, res, () => expensiveConcurrency(req, res, next));
+    next();
+});
+
+app.use('/api/auth', authRoutes);
+app.use('/api/exams', examRoutes);
+app.use('/api/contact', contactRoutes);
+app.use('/api/admin', adminRoutes);
+
+// DIRECT_DELETE_CLASS_ROUTES_V5
+app.get('/api/classes/delete-ping', (req, res) => {
+    res.json({ success: true, deleteClass: true, build: 'class-delete-hard-v5' });
+});
+app.post('/api/classes/class/:id/delete', authMiddleware, deleteClassController.deleteClass);
+app.delete('/api/classes/class/:id', authMiddleware, deleteClassController.deleteClass);
+
+app.use('/api/classes', classRoutes);
+app.use('/api/class-exams', classExamRoutes);
+app.use('/api/tickets', ticketRoutes);
+app.use('/api/gamification', gamificationRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/advisor', advisorRoutes);
+app.use('/api/subscription', subscriptionRoutes);
+app.use('/api/generation', generationRoutes);
+app.use('/api/profile', profileRoutes);
+
+// ============================================
+// 💚 Health Check
+// ============================================
+app.get('/api/health', (req, res) => {
+    res.json({
+        status: 'OK',
+        timestamp: new Date().toISOString(),
+        build: 'class-delete-direct-v4'
+    });
+});
+
+// ============================================
+// ❌ 404 Handler
+// ============================================
+app.use((req, res) => {
+    res.status(404).json({ success: false, message: 'Route not found' });
+});
+
+// ============================================
+// ⚠️ Error Handler
+// ============================================
+app.use((err, req, res, next) => {
+    const status = err.status || err.statusCode || (err.type === 'entity.too.large' ? 413 : 500);
+    const requestIdText = req.id ? ` requestId=${req.id}` : '';
+    logger.error(`Server error:${requestIdText}`, err.message);
+
+    if (err.message === 'CORS_NOT_ALLOWED') {
+        return res.status(403).json({ success: false, message: 'Origin not allowed' });
+    }
+    if (status === 413) {
+        return res.status(413).json({ success: false, message: 'حجم درخواست بیش از حد مجاز است' });
+    }
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+        success: false,
+        message: status >= 500 ? 'خطای داخلی سرور' : (err.message || 'خطای درخواست'),
+        requestId: req.id
+    });
+});
+
+// ============================================
+// 🗄️ اجرای مایگریشن‌های خودکار سبک
+// ============================================
+async function runAutoMigrations() {
+    try {
+        const db = require('./config/db');
+
+        const newColumns = [
+            'class_exams_taken',
+            'class_questions_answered',
+            'personal_exams_completed',
+            'personal_questions_answered',
+        ];
+        for (const col of newColumns) {
+            await db.query(`ALTER TABLE usage_counters ADD COLUMN IF NOT EXISTS ${col} INTEGER NOT NULL DEFAULT 0`);
+        }
+        logger.info('✅ Auto-migrations: usage_counters columns OK');
+
+        await db.query(`
+            CREATE TABLE IF NOT EXISTS user_points (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                total_points INTEGER NOT NULL DEFAULT 0,
+                level INTEGER NOT NULL DEFAULT 1,
+                experience INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT NOW(),
+                updated_at TIMESTAMP DEFAULT NOW()
+            )
+        `);
+        await db.query(`
+            CREATE TABLE IF NOT EXISTS point_transactions (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                points INTEGER NOT NULL,
+                reason VARCHAR(100) NOT NULL,
+                reference_id INTEGER,
+                reference_type VARCHAR(50),
+                created_at TIMESTAMP DEFAULT NOW()
+            )
+        `);
+        await db.query(`
+            CREATE TABLE IF NOT EXISTS badges (
+                id SERIAL PRIMARY KEY,
+                name VARCHAR(50) NOT NULL UNIQUE,
+                title VARCHAR(100) NOT NULL,
+                icon VARCHAR(10) DEFAULT '🏅',
+                description TEXT,
+                requirement_type VARCHAR(50) NOT NULL,
+                requirement_value INTEGER NOT NULL DEFAULT 1,
+                subject_filter VARCHAR(50),
+                category VARCHAR(50) DEFAULT 'general',
+                created_at TIMESTAMP DEFAULT NOW()
+            )
+        `);
+        await db.query(`
+            CREATE TABLE IF NOT EXISTS user_badges (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                badge_id INTEGER NOT NULL REFERENCES badges(id) ON DELETE CASCADE,
+                earned_at TIMESTAMP DEFAULT NOW(),
+                UNIQUE(user_id, badge_id)
+            )
+        `);
+        try { await db.query(`CREATE INDEX IF NOT EXISTS idx_pt_user ON point_transactions(user_id)`); } catch(_) {}
+        try { await db.query(`CREATE INDEX IF NOT EXISTS idx_ub_user ON user_badges(user_id)`); } catch(_) {}
+
+        const defaultBadges = [
+            ['first_exam', 'اولین آزمون', '📝', 'اولین آزمون خود را تکمیل کنید', 'exam_count', 1, 'exam'],
+            ['five_exams', 'پنج آزمون', '📚', '۵ آزمون تکمیل کنید', 'exam_count', 5, 'exam'],
+            ['ten_exams', 'ده آزمون', '🎓', '۱۰ آزمون تکمیل کنید', 'exam_count', 10, 'exam'],
+            ['twenty_exams', 'بیست آزمون', '🏆', '۲۰ آزمون تکمیل کنید', 'exam_count', 20, 'exam'],
+            ['high_score', 'نمره عالی', '⭐', 'در یک آزمون نمره بالای ۹۰ بگیرید', 'high_score', 1, 'exam'],
+            ['three_high_scores', 'سه نمره عالی', '🌟', 'در ۳ آزمون نمره بالای ۹۰ بگیرید', 'high_score', 3, 'exam'],
+            ['perfect_score', 'نمره کامل', '💎', 'در یک آزمون نمره ۱۰۰ بگیرید', 'perfect_score', 1, 'exam'],
+            ['first_class', 'اولین کلاس', '🏫', 'اولین کلاس خود را بسازید', 'class_count', 1, 'class'],
+            ['three_classes', 'سه کلاس', '👨‍🏫', '۳ کلاس بسازید', 'class_count', 3, 'class'],
+        ];
+        for (const b of defaultBadges) {
+            await db.query(
+                `INSERT INTO badges (name, title, icon, description, requirement_type, requirement_value, category)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (name) DO NOTHING`,
+                b
+            );
+        }
+
+        logger.info('✅ Auto-migrations applied successfully');
+    } catch (e) {
+        logger.warn('⚠️ Auto-migration warning:', e.message);
+    }
+}
+
+const PORT = process.env.PORT || 5001;
+const server = app.listen(PORT, '0.0.0.0', async () => {
+    await runAutoMigrations();
+    logger.info(`\n✅ Server is running on port ${PORT}`);
+    logger.info(`📍 API available at http://localhost:${PORT}/api`);
+    logger.info(`🌐 CORS enabled for: ${allowedOrigins.join(', ')}\n`);
+});
+
+server.keepAliveTimeout = Number(process.env.KEEP_ALIVE_TIMEOUT_MS || 65000);
+server.headersTimeout = Number(process.env.HEADERS_TIMEOUT_MS || 70000);
+server.requestTimeout = Number(process.env.REQUEST_TIMEOUT_MS || 120000);
+
+function shutdown(signal) {
+    logger.info(`${signal} received, shutting down gracefully...`);
+    server.close(() => {
+        try { require('./config/db').pool.end(); } catch (_) {}
+        process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('unhandledRejection', (err) => logger.error('Unhandled rejection:', err));
+process.on('uncaughtException', (err) => {
+    logger.error('Uncaught exception:', err);
+    shutdown('uncaughtException');
+});

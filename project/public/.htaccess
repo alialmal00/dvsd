@@ -1,0 +1,40 @@
+Options -Indexes
+DirectoryIndex index.html
+DirectorySlash Off
+
+<IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "SAMEORIGIN"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+  Header always set Strict-Transport-Security "max-age=15552000; includeSubDomains"
+  Header always set X-XSS-Protection "0"
+  Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+  <FilesMatch "\.(html)$">
+    Header set Cache-Control "no-cache, no-store, must-revalidate"
+    Header set Pragma "no-cache"
+    Header set Expires "0"
+  </FilesMatch>
+</IfModule>
+
+RewriteEngine On
+RewriteBase /
+
+# فایل واقعی همان‌طور سرو شود
+RewriteCond %{REQUEST_FILENAME} -f
+RewriteRule ^ - [L]
+
+# اسکریپت کلادفلر اگر فایل نداشت، HTML برنگردان (باعث Unexpected token < می‌شود)
+RewriteRule ^cdn-cgi/ - [R=404,L]
+
+# پسوند استاتیک گمشده → 404 خام، نه index.html
+RewriteCond %{REQUEST_URI} \.(js|mjs|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot)$ [NC]
+RewriteRule ^ - [R=404,L]
+
+RewriteCond %{REQUEST_URI} ^/cgi-bin/ [NC,OR]
+RewriteCond %{REQUEST_URI} ^/\.well-known/
+RewriteRule ^ - [L]
+
+# مسیرهای SPA
+RewriteRule ^index\.html$ - [L]
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^ /index.html [L]

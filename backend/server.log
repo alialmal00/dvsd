@@ -1,0 +1,37 @@
+nohup: ignoring input
+📋 examController loaded: [
+  'startExam',
+  'completeExam',
+  'saveExam',
+  'getUserExams',
+  'getExamById',
+  'updateExam',
+  'deleteExam',
+  'getUserStats'
+]
+📋 classController loaded: [
+  'createOrganization',
+  'getOrganizationMembers',
+  'getOrganizationFullMembers',
+  'addMemberToOrganization',
+  'leaveOrganization',
+  'expelTeacher',
+  'changeMemberRole',
+  'createClass',
+  'getMyClasses',
+  'getClassById',
+  'joinClassByCode',
+  'inviteToClass',
+  'acceptInvitation',
+  'getClassMembers',
+  'leaveClass',
+  'expelStudent',
+  'removeMember',
+  'getClassExams'
+]
+📋 advisorController loaded: [ 'chat' ]
+
+✅ Server is running on port 5001
+📍 API available at http://localhost:5001/api
+🌐 CORS enabled for: https://azmoonik.ir, https://www.azmoonik.ir, http://localhost:6484, http://localhost:5173, http://localhost:5000
+

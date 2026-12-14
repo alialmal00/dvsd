@@ -1,0 +1,95 @@
+/* src/styles/global.css */
+@import url('https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css');
+
+:root {
+  --az-bg: #f8fafc;
+  --az-card: #ffffff;
+  --az-line: #e2e8f0;
+  --az-text: #0f172a;
+  --az-muted: #64748b;
+  --az-primary: #1e40af;
+  --az-primary-soft: #eff6ff;
+  --az-ok: #047857;
+  --az-ok-bg: #ecfdf5;
+  --az-bad: #b91c1c;
+  --az-bad-bg: #fef2f2;
+  --az-warn: #b45309;
+  --az-warn-bg: #fffbeb;
+  --az-radius: 14px;
+  --az-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.04);
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  font-family: 'Vazirmatn', 'IRANSans', 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  font-weight: 400;
+  font-size: 16px;
+  line-height: 1.6;
+  direction: rtl;
+  background-color: var(--az-bg);
+  color: var(--az-text);
+  overflow-x: hidden;
+  max-width: 100%;
+}
+html {
+  overscroll-behavior-y: none;
+}
+
+body.az-app,
+body.az-auth {
+  padding-bottom: 0 !important;
+}
+
+h1, h2, h3, h4, h5, h6 {
+  font-family: inherit;
+  font-weight: 700;
+  color: var(--az-text);
+}
+
+button, .btn, .action-btn, .nav-btn, .tab-btn {
+  font-family: inherit;
+}
+
+input, textarea, select, .input-field, .search-input {
+  font-family: inherit;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.fade-in { animation: fadeIn 0.35s ease forwards; }
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: #f1f5f9; }
+::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+
+.spinner {
+  display: inline-block;
+  width: 20px;
+  height: 20px;
+  border: 2px solid #fff;
+  border-top: 2px solid transparent;
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.persian-numbers { font-feature-settings: "ss01"; }
+.tabular-numbers { font-feature-settings: "tnum", "ss01"; }
+
+@media (max-width: 768px) {
+  .desktop-only { display: none !important; }
+  body, html { font-size: 14px; }
+}
+@media (min-width: 769px) {
+  .mobile-only { display: none !important; }
+}
