@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+node_modules/
+*.log
+server.log
+stderr.log
+_bak_*/
+*.bak
+*.bak-*
+tmp/
